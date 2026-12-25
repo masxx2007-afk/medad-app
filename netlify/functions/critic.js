@@ -174,7 +174,7 @@ exports.handler = async (event) => {
       headers,
       body: JSON.stringify({ error: 'UPSTREAM_ERROR', upstreamStatus: lastStatus, detail: lastError })
     };
-  } catch (err) {
+  } catch (err){
     return {
       statusCode: 500,
       headers,
