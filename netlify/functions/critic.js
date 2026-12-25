@@ -3,17 +3,27 @@ exports.handler = async (event) => {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Content-Type',
-    'Access-Control-Allow-Methods': 'POST, OPTIONS'
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
   };
 
   if (event.httpMethod === 'OPTIONS') {
     return { statusCode: 204, headers, body: '' };
   }
+
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+
+  if (event.httpMethod === 'GET') {
+    return {
+      statusCode: 200,
+      headers,
+      body: JSON.stringify({ ok: true, hasKey: Boolean(apiKey) })
+    };
+  }
+
   if (event.httpMethod !== 'POST') {
     return { statusCode: 405, headers, body: JSON.stringify({ error: 'Method not allowed' }) };
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return {
       statusCode: 500,
@@ -28,7 +38,6 @@ exports.handler = async (event) => {
     const docTitle = String(payload.docTitle || 'مسودة جديدة').slice(0, 120);
     const docGenre = String(payload.docGenre || 'رواية').slice(0, 40);
     const docContent = String(payload.docContent || '').slice(0, 6000);
-    const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 
     const docContext = docContent.trim()
       ? `\n\nنص المستخدم الحالي (${docTitle} - ${docGenre}):\n"""${docContent}"""`
@@ -51,37 +60,56 @@ exports.handler = async (event) => {
       return { statusCode: 400, headers, body: JSON.stringify({ error: 'EMPTY_MESSAGE' }) };
     }
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents,
-        generationConfig: { temperature: 0.72 }
-      })
-    });
+    const models = process.env.GEMINI_MODEL
+      ? [process.env.GEMINI_MODEL.trim()]
+      : ['gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash'];
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      return {
-        statusCode: res.status,
-        headers,
-        body: JSON.stringify({ error: 'UPSTREAM_ERROR', detail: errText.slice(0, 300) })
-      };
+    let lastStatus = 502;
+    let lastError = '';
+
+    for (const model of models) {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents,
+          generationConfig: { temperature: 0.72 }
+        })
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        const reply = (data?.candidates?.[0]?.content?.parts || [])
+          .map((p) => p.text || '')
+          .join('')
+          .trim();
+
+        if (reply) {
+          return { statusCode: 200, headers, body: JSON.stringify({ reply, model }) };
+        }
+        lastError = 'EMPTY_REPLY';
+        continue;
+      }
+
+      lastStatus = res.status;
+      lastError = (await res.text().catch(() => '')).slice(0, 300);
+
+      if (res.status === 404) {
+        continue;
+      }
+      break;
     }
 
-    const data = await res.json();
-    const reply = (data?.candidates?.[0]?.content?.parts || [])
-      .map((p) => p.text || '')
-      .join('')
-      .trim();
-
-    if (!reply) {
-      return { statusCode: 502, headers, body: JSON.stringify({ error: 'EMPTY_REPLY' }) };
-    }
-
-    return { statusCode: 200, headers, body: JSON.stringify({ reply }) };
+    return {
+      statusCode: 502,
+      headers,
+      body: JSON.stringify({ error: 'UPSTREAM_ERROR', upstreamStatus: lastStatus, detail: lastError })
+    };
   } catch (err) {
     return {
       statusCode: 500,
